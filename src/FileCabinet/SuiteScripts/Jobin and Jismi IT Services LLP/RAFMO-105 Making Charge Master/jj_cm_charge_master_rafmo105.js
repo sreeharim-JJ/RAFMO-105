@@ -283,11 +283,14 @@ define(['N/search', 'N/format', 'N/log'],
             }
             let mc = getApprovedMakingCharge(itemId, vendorId, tranDate);
             if (!mc) {
-                return { status: 'NO_MAKING_CHARGE', message: 'No approved Making Charge record found for this Item/Vendor/Date.' };
+                // Vendor has no approved Making Charge record for this item: rate = Pure Rate x Purity% only
+                let baseRate = calculateRate(pureRate, info.purity, 0, 0);
+                log.audit('computeLineRate OK (no making charge)', JSON.stringify({ itemId: itemId, vendorId: vendorId, pureRate: pureRate, purity: info.purity, rate: baseRate }));
+                return { status: 'OK', rate: baseRate, makingCharge: false, message: 'No approved Making Charge for this Item/Vendor/Date. Rate = Pure Rate x Purity%.' };
             }
             let rate = calculateRate(pureRate, info.purity, mc.percent, mc.perGram);
             log.audit('computeLineRate OK', JSON.stringify({ itemId: itemId, vendorId: vendorId, pureRate: pureRate, purity: info.purity, mc: mc, rate: rate }));
-            return { status: 'OK', rate: rate, mcId: mc.id };
+            return { status: 'OK', rate: rate, mcId: mc.id, makingCharge: true };
         }
 
         return {
