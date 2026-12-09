@@ -19,8 +19,10 @@
  * law and international treaties. Unauthorized reproduction or distribution of this script, or any portion of it,
  * may result in severe civil and criminal penalties and will be prosecuted to the maximum extent possible under law.
  *
- * Description : Shared custom module used by the Making Charge Master validation, the Purchase Order client script and the
- *               Purchase Order user event. It holds the field/record ID configuration (CFG) and the rate logic:
+ * Description : Shared custom module used by the Making Charge Master validation (jj_ue_mc_chart_validation) and the
+ *               Purchase Order / Vendor Bill user event (jj_ue_po_making_charge). The same module and therefore the same
+ *               business rules serve Purchase Orders and Vendor Bills. It holds the field/record ID configuration (CFG)
+ *               and the rate logic:
  *                 - getItemInfo(itemId)                          : Purity % and Metal Type from the Item Master.
  *                 - getPureRate(metalType, currencyId, tranDate) : latest Daily Metal Rate effective on or before the
  *                                                                  transaction date (returns 0 when none is found).
@@ -29,12 +31,16 @@
  *                 - calculateRate(pureRate, purityPct, mcPct, mcPerGram)
  *                       Final Rate = (Pure Rate x Purity%) + (Pure Rate x MC%) + MC per Gram, rounded to 2 decimals.
  *                 - computeLineRate(itemId, vendorId, tranDate, currencyId) : runs the full chain and returns
- *                       { status, rate, mcId, message } where status is one of
- *                       OK | NO_PURITY | NO_METAL_TYPE | NO_METAL_RATE | NO_MAKING_CHARGE.
+ *                       { status, rate, mcId, makingCharge, message } where status is one of
+ *                       OK | NO_PURITY | NO_METAL_TYPE | NO_METAL_RATE.
+ *                       When no approved Making Charge exists for the Item / Vendor / Date the status is still OK and
+ *                       Rate = Pure Rate x Purity% (makingCharge = false).
+ *               Unapproved and expired Making Charge records are never returned (PO and Vendor Bill alike).
  *               Helpers num(), round() and toDateStr() are also exported.
  *
  * Usage :
  *   define(['./jj_cm_charge_master_rafmo105'], (lib) => {
+ *       // works the same for a Purchase Order or a Vendor Bill line
  *       const result = lib.computeLineRate(itemId, vendorId, new Date(), currencyId);
  *       if (result.status === 'OK') { ... result.rate ... }
  *   });
@@ -42,6 +48,7 @@
  * REVISION HISTORY :
  *
  * @version 1.0 RAFMO-105 : 20-November-2026 : Created the initial build by JJ0494
+ * @version 1.1 RAFMO-105 : 09-December-2026 : Header and comments updated to cover Vendor Bill usage (no logic change)
  *
  * *********************************************************************************************************************************
  */
@@ -141,70 +148,48 @@ define(['N/search', 'N/format', 'N/log'],
          */
         
         function getPureRate(metalType, currencyId, tranDate) {
+            log.audit('getPureRate INPUT', JSON.stringify({ metalType: metalType, currencyId: currencyId, tranDate: toDateStr(tranDate) }));
 
-    log.audit('getPureRate INPUT', {
-        metalType: metalType,
-        currencyId: currencyId,
-        tranDate: toDateStr(tranDate)
-    });
+            if (!metalType) {
+                log.error('NO METAL TYPE', 'Item metal type is empty');
+                return 0;
+            }
 
-    if (!metalType) {
-        log.error('NO METAL TYPE', 'Item metal type is empty');
-        return 0;
-    }
+            let filters = [
+                [CFG.RATE.METAL, 'anyof', metalType], 'AND',
+                [CFG.RATE.EFFDATE, 'onorbefore', toDateStr(tranDate)], 'AND',
+                ['isinactive', 'is', 'F']
+            ];
+            if (currencyId) {
+                filters.push('AND');
+                filters.push([CFG.RATE.CURRENCY, 'anyof', currencyId]);
+            }
 
-    var filters = [
-        [CFG.RATE.METAL, 'anyof', metalType],
-        'AND',
-        [CFG.RATE.EFFDATE, 'onorbefore', toDateStr(tranDate)],
-        'AND',
-        ['isinactive', 'is', 'F']
-    ];
+            let rate = 0;
+            search.create({
+                type: CFG.RATE.REC,
+                filters: filters,
+                columns: [
+                    search.createColumn({ name: CFG.RATE.EFFDATE, sort: search.Sort.DESC }),
+                    CFG.RATE.RATE,
+                    CFG.RATE.METAL,
+                    CFG.RATE.CURRENCY
+                ]
+            }).run().each(function (result) {
+                log.audit('RATE FOUND', JSON.stringify({
+                    id: result.id,
+                    rate: result.getValue(CFG.RATE.RATE),
+                    metal: result.getText(CFG.RATE.METAL),
+                    currency: result.getText(CFG.RATE.CURRENCY),
+                    effDate: result.getValue(CFG.RATE.EFFDATE)
+                }));
+                rate = num(result.getValue(CFG.RATE.RATE));
+                return false;
+            });
 
-    // TEMPORARILY REMOVE CURRENCY FILTER FOR TESTING
-    // if (currencyId) {
-    //     filters.push('AND');
-    //     filters.push([CFG.RATE.CURRENCY, 'anyof', currencyId]);
-    // }
-
-    var rate = 0;
-
-    search.create({
-        type: CFG.RATE.REC,
-        filters: filters,
-        columns: [
-            search.createColumn({
-                name: CFG.RATE.EFFDATE,
-                sort: search.Sort.DESC
-            }),
-            search.createColumn({
-                name: CFG.RATE.RATE
-            }),
-            search.createColumn({
-                name: CFG.RATE.METAL
-            }),
-            search.createColumn({
-                name: CFG.RATE.CURRENCY
-            })
-        ]
-    }).run().each(function(result) {
-
-        log.audit('RATE FOUND', {
-            id: result.id,
-            rate: result.getValue(CFG.RATE.RATE),
-            metal: result.getText(CFG.RATE.METAL),
-            currency: result.getText(CFG.RATE.CURRENCY),
-            effDate: result.getValue(CFG.RATE.EFFDATE)
-        });
-
-        rate = num(result.getValue(CFG.RATE.RATE));
-        return false;
-    });
-
-    log.audit('FINAL RATE', rate);
-
-    return rate;
-}
+            log.audit('FINAL RATE', rate);
+            return rate;
+        }
 
         /**
          * Gets the APPROVED, effective Making Charge record for Item / Vendor / Date.

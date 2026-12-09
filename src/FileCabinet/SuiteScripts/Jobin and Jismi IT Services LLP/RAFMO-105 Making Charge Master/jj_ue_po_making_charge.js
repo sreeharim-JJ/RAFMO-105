@@ -20,186 +20,148 @@
  * law and international treaties. Unauthorized reproduction or distribution of this script, or any portion of it,
  * may result in severe civil and criminal penalties and will be prosecuted to the maximum extent possible under law.
  *
- * Description : Purchase Order user event script and the authoritative server-side check for the making charge rate.
+ * Description : Purchase Order and Vendor Bill user event script and the authoritative server-side check for the making
+ *               charge rate. One script, deployed on both record types:
+ *                 - Purchase Order : existing deployment
+ *                 - Vendor Bill    : customdeploy_jj_ue_po_mc_vendor_bill
  *               On create / edit / copy (beforeSubmit) it recalculates the rate and amount (rate x quantity) of every item
  *               line using the Daily Pure Metal Rate, Item Purity % and the APPROVED, effective Making Charge record for
- *               Item + Vendor + Transaction Date. Lines that cannot be priced (no purity, metal type, metal rate or
- *               approved making charge) are left unchanged and the reason is written to the Execution Log.
- *               Unapproved records are never applied.
+ *               Item + Vendor + Transaction Date:
+ *                   Final Rate = (Pure Rate x Purity%) + (Pure Rate x MC%) + MC per Gram
+ *               Unapproved and expired Making Charge records are never applied. If the vendor has no approved record for
+ *               the item the rate is Pure Rate x Purity% only.
+ *               Lines that cannot be priced (no purity or metal type) are left unchanged and the reason is written to the
+ *               Execution Log. Only the Items sublist is priced (not the Expense sublist).
+ *               Purchase Order : a line with no Daily Metal Rate is left unchanged (logged only).
+ *               Vendor Bill    : a line with purity + metal type but no Daily Metal Rate blocks the save with error
+ *                                JJ_VB_NO_METAL_RATE (BLOCK_VB_ON_NO_RATE), so a bill is never saved with a stale or
+ *                                manual rate. Bills created from a PO are re-priced as 'create'.
+ *               All calculation logic is in the shared library jj_cm_charge_master_rafmo105.
+ *
  * REVISION HISTORY :
  *
  * @version 1.0 RAFMO-105 : 20-November-2026 : Created the initial build by JJ0494
+ * @version 1.1 RAFMO-105 : 09-December-2026 : Added Vendor Bill support in the same script
  * *********************************************************************************************************************************
  */
-define(['./jj_cm_charge_master_rafmo105'],
+define(['./jj_cm_charge_master_rafmo105', 'N/error', 'N/log'],
     /**
      * @param lib
+     * @param error
+     * @param log
      */
-    (lib) => {
+    (lib, error, log) => {
 
-        /**
-         * Defines the function definition that is executed before record is loaded.
-         * @param {Object} scriptContext
-         * @param {Record} scriptContext.newRecord - New record
-         * @param {string} scriptContext.type - Trigger type; use values from the context.UserEventType enum
-         * @param {Form} scriptContext.form - Current form
-         * @param {ServletRequest} scriptContext.request - HTTP request information sent from the browser for a client action only.
-         * @since 2015.2
-         */
+        // Vendor Bill only: block the save when a metal item has no Daily Metal Rate. Set to false for PO-identical behaviour.
+        const BLOCK_VB_ON_NO_RATE = true;
+
         const beforeLoad = (scriptContext) => {
 
         }
 
         /**
-         * Defines the function definition that is executed before record is submitted.
          * @param {Object} scriptContext
          * @param {Record} scriptContext.newRecord - New record
          * @param {Record} scriptContext.oldRecord - Old record
-         * @param {string} scriptContext.type - Trigger type; use values from the context.UserEventType enum
-         * @since 2015.2
+         * @param {string} scriptContext.type - Trigger type
          */
         const beforeSubmit = (scriptContext) => {
 
-    log.audit('PO making charge UE fired', 'type: ' + scriptContext.type);
+            let rec = scriptContext.newRecord;
+            let recType = rec.type;   // 'purchaseorder' | 'vendorbill'
+            let label = (recType === 'vendorbill') ? 'VB' : 'PO';
 
-    if (['create', 'edit', 'copy'].indexOf(scriptContext.type) === -1) {
-        return;
-    }
+            log.audit(label + ' making charge UE fired', 'type: ' + scriptContext.type);
 
-    try {
-
-        let rec = scriptContext.newRecord;
-
-        let vendorId = rec.getValue({
-            fieldId: 'entity'
-        });
-
-        let tranDate = rec.getValue({
-            fieldId: 'trandate'
-        });
-
-        let currencyId = rec.getValue({
-            fieldId: 'currency'
-        });
-
-        log.audit('PO header values', JSON.stringify({
-            vendor: vendorId,
-            date: String(tranDate),
-            currency: currencyId,
-            lines: rec.getLineCount({
-                sublistId: 'item'
-            })
-        }));
-
-        if (!vendorId || !tranDate) {
-            log.audit(
-                'Making Charge Skipped',
-                'Vendor or Transaction Date is missing'
-            );
-            return;
-        }
-
-        let cache = {};
-
-        let lineCount = rec.getLineCount({
-            sublistId: 'item'
-        });
-
-        for (let i = 0; i < lineCount; i++) {
-
-            let itemId = rec.getSublistValue({
-                sublistId: 'item',
-                fieldId: 'item',
-                line: i
-            });
-
-            if (!itemId) {
-                continue;
+            if (['create', 'edit', 'copy'].indexOf(scriptContext.type) === -1) {
+                return;
             }
 
-            if (!cache[itemId]) {
-                cache[itemId] = lib.computeLineRate(
-                    itemId,
-                    vendorId,
-                    tranDate,
-                    currencyId
-                );
+            let blocked = [];
+
+            try {
+
+                let vendorId = rec.getValue({ fieldId: 'entity' });
+                let tranDate = rec.getValue({ fieldId: 'trandate' });
+                let currencyId = rec.getValue({ fieldId: 'currency' });
+
+                log.audit(label + ' header values', JSON.stringify({
+                    vendor: vendorId,
+                    date: String(tranDate),
+                    currency: currencyId,
+                    lines: rec.getLineCount({ sublistId: 'item' })
+                }));
+
+                if (!vendorId || !tranDate) {
+                    log.audit('Making Charge Skipped', 'Vendor or Transaction Date is missing');
+                    return;
+                }
+
+                let cache = {};
+                let lineCount = rec.getLineCount({ sublistId: 'item' });
+
+                for (let i = 0; i < lineCount; i++) {
+
+                    let itemId = rec.getSublistValue({ sublistId: 'item', fieldId: 'item', line: i });
+
+                    if (!itemId) {
+                        continue;
+                    }
+
+                    if (!cache[itemId]) {
+                        cache[itemId] = lib.computeLineRate(itemId, vendorId, tranDate, currencyId);
+                    }
+
+                    let result = cache[itemId];
+
+                    if (result.status === 'OK') {
+
+                        let quantity = lib.num(rec.getSublistValue({ sublistId: 'item', fieldId: 'quantity', line: i }));
+                        let amount = lib.round(result.rate * quantity);
+
+                        rec.setSublistValue({ sublistId: 'item', fieldId: 'rate', line: i, value: result.rate });
+                        rec.setSublistValue({ sublistId: 'item', fieldId: 'amount', line: i, value: amount });
+
+                        log.audit('Rate Applied', JSON.stringify({
+                            record: recType,
+                            line: i + 1,
+                            item: itemId,
+                            quantity: quantity,
+                            rate: result.rate,
+                            amount: amount,
+                            makingChargeId: result.mcId || null
+                        }));
+
+                    } else {
+
+                        log.audit(label + ' line not auto-priced', JSON.stringify({
+                            line: i + 1,
+                            item: itemId,
+                            status: result.status,
+                            message: result.message || ''
+                        }));
+
+                        if (recType === 'vendorbill' && BLOCK_VB_ON_NO_RATE && result.status === 'NO_METAL_RATE') {
+                            blocked.push('Line ' + (i + 1) + ': ' + result.message);
+                        }
+                    }
+                }
+
+            } catch (e) {
+
+                log.error('error @ beforeSubmit', (e && e.name) + ': ' + (e && e.message) + ' | ' + (e && e.stack));
             }
 
-            let result = cache[itemId];
-
-            if (result.status === 'OK') {
-
-                let quantity = lib.num(
-                    rec.getSublistValue({
-                        sublistId: 'item',
-                        fieldId: 'quantity',
-                        line: i
-                    })
-                );
-
-                let amount = lib.round(result.rate * quantity);
-
-                rec.setSublistValue({
-                    sublistId: 'item',
-                    fieldId: 'rate',
-                    line: i,
-                    value: result.rate
+            // thrown outside the try/catch so the block is not swallowed
+            if (blocked.length) {
+                throw error.create({
+                    name: 'JJ_VB_NO_METAL_RATE',
+                    message: blocked.join(' | '),
+                    notifyOff: true
                 });
-
-                rec.setSublistValue({
-                    sublistId: 'item',
-                    fieldId: 'amount',
-                    line: i,
-                    value: amount
-                });
-
-                log.audit(
-                    'Rate Applied',
-                    JSON.stringify({
-                        line: i + 1,
-                        item: itemId,
-                        quantity: quantity,
-                        rate: result.rate,
-                        amount: amount
-                    })
-                );
-
-            } else {
-
-                log.audit(
-                    'PO line not auto-priced',
-                    JSON.stringify({
-                        line: i + 1,
-                        item: itemId,
-                        status: result.status,
-                        message: result.message || ''
-                    })
-                );
             }
-        }
+        };
 
-    } catch (e) {
-
-        log.error(
-            'error @ beforeSubmit',
-            (e && e.name) +
-            ': ' +
-            (e && e.message) +
-            ' | ' +
-            (e && e.stack)
-        );
-    }
-};
-
-        /**
-         * Defines the function definition that is executed after record is submitted.
-         * @param {Object} scriptContext
-         * @param {Record} scriptContext.newRecord - New record
-         * @param {Record} scriptContext.oldRecord - Old record
-         * @param {string} scriptContext.type - Trigger type; use values from the context.UserEventType enum
-         * @since 2015.2
-         */
         const afterSubmit = (scriptContext) => {
 
         }
