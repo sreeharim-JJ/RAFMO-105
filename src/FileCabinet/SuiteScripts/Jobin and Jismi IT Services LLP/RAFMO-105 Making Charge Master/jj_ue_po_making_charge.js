@@ -11,7 +11,7 @@
  *
  * *********************************************************************************************************************************
  *
- * Author : Jobin and Jismi
+ * Author : Jobin and Jismi IT Services
  *
  * Date Created : 20-November-2026
  *
@@ -42,67 +42,75 @@
  *
  * @version 1.0 RAFMO-105 : 20-November-2026 : Created the initial build by JJ0494
  * @version 1.1 RAFMO-105 : 09-December-2026 : Added Vendor Bill support in the same script
+ * @version 1.2 RAFMO-105 : 17-December-2026 : Aligned to the JJ coding standard: JSDoc, try/catch, helper functions and logging (no logic change) by JJ0494
+ *
  * *********************************************************************************************************************************
  */
 define(['./jj_cm_charge_master_rafmo105', 'N/error', 'N/log'],
-    /**
-     * @param lib
-     * @param error
-     * @param log
-     */
     (lib, error, log) => {
+
+        'use strict';
+
+        const TRAN = lib.CFG.TRAN;
+        const STATUS = lib.CFG.STATUS;
 
         // Vendor Bill only: block the save when a metal item has no Daily Metal Rate. Set to false for PO-identical behaviour.
         const BLOCK_VB_ON_NO_RATE = true;
 
-        const beforeLoad = (scriptContext) => {
+        /**
+         * Sets the calculated rate and amount on one item line.
+         * @param {Record} rec
+         * @param {number} line
+         * @param {Object} result - result of lib.computeLineRate (status OK)
+         * @returns {{quantity: number, amount: number}}
+         */
+        const applyRateToLine = (rec, line, result) => {
+            try {
+                const quantity = lib.num(rec.getSublistValue({ sublistId: TRAN.SUBLIST_ITEM, fieldId: TRAN.QUANTITY, line: line }));
+                const amount = lib.round(result.rate * quantity);
 
-        }
+                rec.setSublistValue({ sublistId: TRAN.SUBLIST_ITEM, fieldId: TRAN.RATE, line: line, value: result.rate });
+                rec.setSublistValue({ sublistId: TRAN.SUBLIST_ITEM, fieldId: TRAN.AMOUNT, line: line, value: amount });
+
+                return { quantity: quantity, amount: amount };
+            } catch (err) {
+                log.error('error@applyRateToLine', err);
+                throw err;
+            }
+        };
 
         /**
-         * @param {Object} scriptContext
-         * @param {Record} scriptContext.newRecord - New record
-         * @param {Record} scriptContext.oldRecord - Old record
-         * @param {string} scriptContext.type - Trigger type
+         * Prices every item line and returns the lines that must block a Vendor Bill save.
+         * @param {Record} rec
+         * @param {string} recType - 'purchaseorder' | 'vendorbill'
+         * @param {string} label - 'PO' | 'VB'
+         * @returns {string[]} blocking messages (empty when nothing blocks)
          */
-        const beforeSubmit = (scriptContext) => {
-
-            let rec = scriptContext.newRecord;
-            let recType = rec.type;   // 'purchaseorder' | 'vendorbill'
-            let label = (recType === 'vendorbill') ? 'VB' : 'PO';
-
-            log.audit(label + ' making charge UE fired', 'type: ' + scriptContext.type);
-
-            if (['create', 'edit', 'copy'].indexOf(scriptContext.type) === -1) {
-                return;
-            }
-
-            let blocked = [];
-
+        const priceLines = (rec, recType, label) => {
             try {
+                const blocked = [];
+                const vendorId = rec.getValue({ fieldId: TRAN.ENTITY });
+                const tranDate = rec.getValue({ fieldId: TRAN.TRANDATE });
+                const currencyId = rec.getValue({ fieldId: TRAN.CURRENCY });
+                const lineCount = rec.getLineCount({ sublistId: TRAN.SUBLIST_ITEM });
 
-                let vendorId = rec.getValue({ fieldId: 'entity' });
-                let tranDate = rec.getValue({ fieldId: 'trandate' });
-                let currencyId = rec.getValue({ fieldId: 'currency' });
-
-                log.audit(label + ' header values', JSON.stringify({
+                log.debug(`RAFMO-105 ${label} header values`, JSON.stringify({
                     vendor: vendorId,
                     date: String(tranDate),
                     currency: currencyId,
-                    lines: rec.getLineCount({ sublistId: 'item' })
+                    lines: lineCount
                 }));
 
                 if (!vendorId || !tranDate) {
-                    log.audit('Making Charge Skipped', 'Vendor or Transaction Date is missing');
-                    return;
+                    log.audit('RAFMO-105 Making Charge skipped', 'Vendor or Transaction Date is missing');
+                    return blocked;
                 }
 
-                let cache = {};
-                let lineCount = rec.getLineCount({ sublistId: 'item' });
+                const cache = {};
 
                 for (let i = 0; i < lineCount; i++) {
 
-                    let itemId = rec.getSublistValue({ sublistId: 'item', fieldId: 'item', line: i });
+                    const itemId = rec.getSublistValue({ sublistId: TRAN.SUBLIST_ITEM, fieldId: TRAN.ITEM, line: i });
 
                     if (!itemId) {
                         continue;
@@ -112,60 +120,79 @@ define(['./jj_cm_charge_master_rafmo105', 'N/error', 'N/log'],
                         cache[itemId] = lib.computeLineRate(itemId, vendorId, tranDate, currencyId);
                     }
 
-                    let result = cache[itemId];
+                    const result = cache[itemId];
 
-                    if (result.status === 'OK') {
+                    if (result.status === STATUS.OK) {
 
-                        let quantity = lib.num(rec.getSublistValue({ sublistId: 'item', fieldId: 'quantity', line: i }));
-                        let amount = lib.round(result.rate * quantity);
+                        const applied = applyRateToLine(rec, i, result);
 
-                        rec.setSublistValue({ sublistId: 'item', fieldId: 'rate', line: i, value: result.rate });
-                        rec.setSublistValue({ sublistId: 'item', fieldId: 'amount', line: i, value: amount });
-
-                        log.audit('Rate Applied', JSON.stringify({
+                        log.audit('RAFMO-105 Rate applied', JSON.stringify({
                             record: recType,
                             line: i + 1,
                             item: itemId,
-                            quantity: quantity,
+                            quantity: applied.quantity,
                             rate: result.rate,
-                            amount: amount,
+                            amount: applied.amount,
                             makingChargeId: result.mcId || null
                         }));
 
                     } else {
 
-                        log.audit(label + ' line not auto-priced', JSON.stringify({
+                        log.audit(`RAFMO-105 ${label} line not auto-priced`, JSON.stringify({
                             line: i + 1,
                             item: itemId,
                             status: result.status,
                             message: result.message || ''
                         }));
 
-                        if (recType === 'vendorbill' && BLOCK_VB_ON_NO_RATE && result.status === 'NO_METAL_RATE') {
-                            blocked.push('Line ' + (i + 1) + ': ' + result.message);
+                        if (recType === TRAN.VENDOR_BILL && BLOCK_VB_ON_NO_RATE && result.status === STATUS.NO_METAL_RATE) {
+                            blocked.push(`Line ${i + 1}: ${result.message}`);
                         }
                     }
                 }
 
-            } catch (e) {
-
-                log.error('error @ beforeSubmit', (e && e.name) + ': ' + (e && e.message) + ' | ' + (e && e.stack));
-            }
-
-            // thrown outside the try/catch so the block is not swallowed
-            if (blocked.length) {
-                throw error.create({
-                    name: 'JJ_VB_NO_METAL_RATE',
-                    message: blocked.join(' | '),
-                    notifyOff: true
-                });
+                return blocked;
+            } catch (err) {
+                log.error('error@priceLines', err);
+                return [];   // pricing errors are logged only, the save continues
             }
         };
 
-        const afterSubmit = (scriptContext) => {
+        /**
+         * Recalculates rate and amount of every item line before the record is saved.
+         * @param {Object} scriptContext
+         * @param {Record} scriptContext.newRecord - New record
+         * @param {string} scriptContext.type - Trigger type
+         * @returns {void}
+         */
+        const beforeSubmit = (scriptContext) => {
+            try {
+                const rec = scriptContext.newRecord;
+                const recType = rec.type;   // 'purchaseorder' | 'vendorbill'
+                const label = (recType === TRAN.VENDOR_BILL) ? 'VB' : 'PO';
 
-        }
+                log.audit(`RAFMO-105 ${label} making charge UE fired`, `type: ${scriptContext.type}`);
 
-        return { beforeLoad, beforeSubmit, afterSubmit }
+                if (['create', 'edit', 'copy'].indexOf(scriptContext.type) === -1) {
+                    return;
+                }
+
+                const blocked = priceLines(rec, recType, label);
+
+                if (blocked.length) {
+                    log.audit(`RAFMO-105 ${label} save blocked`, blocked.join(' | '));
+                    throw error.create({
+                        name: lib.CFG.ERR.VB_NO_METAL_RATE,
+                        message: blocked.join(' | '),
+                        notifyOff: true
+                    });
+                }
+            } catch (err) {
+                log.error('error@beforeSubmit', err);
+                throw err;   // the Vendor Bill block must stop the save
+            }
+        };
+
+        return { beforeSubmit };
 
     });
